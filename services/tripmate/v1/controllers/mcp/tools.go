@@ -366,7 +366,7 @@ func (c *controller) createBillExpense(ctx context.Context, req *mcp.CallToolReq
 		return nil, out, nil
 	}
 	description := strings.TrimSpace(in.Description)
-	if duplicate := c.recentDuplicate(ctx, k, tc, day, description, total, currency); duplicate != nil {
+	if duplicate := c.recentDuplicate(ctx, k, tc, day, description, total, currency, payers, owedBySplits(splits)); duplicate != nil {
 		summary := expenseSummary(*duplicate, names)
 		out.Expense, out.Duplicate = &summary, true
 		out.Message = "This bill was already saved a moment ago; nothing new was created."
@@ -465,7 +465,7 @@ func (c *controller) addExpense(ctx context.Context, req *mcp.CallToolRequest, i
 	default:
 		return nil, savedExpenseOut{}, errors.New("split_type must be equal, manual, percent or shares (use create_bill_expense for itemised bills)")
 	}
-	if duplicate := c.recentDuplicate(ctx, k, tc, day, input.Description, amount, currency); duplicate != nil {
+	if duplicate := c.recentDuplicate(ctx, k, tc, day, input.Description, amount, currency, payers, owedBy(input)); duplicate != nil {
 		return nil, savedExpenseOut{Expense: expenseSummary(*duplicate, names), InBase: conv.out(amount), Duplicate: true,
 			Message: "This expense was already saved a moment ago; nothing new was created."}, nil
 	}
@@ -618,7 +618,11 @@ func (c *controller) tripDetail(ctx context.Context, k *caller, code string) (*t
 	}
 	out.Participants = make([]participantOut, 0, len(parts))
 	for _, part := range parts {
-		out.Participants = append(out.Participants, participantOut{UserID: part.UserID.String(), Name: part.EffectiveName(), Role: string(part.Role)})
+		entry := participantOut{UserID: part.UserID.String(), Name: part.EffectiveName(), Role: string(part.Role)}
+		out.Participants = append(out.Participants, entry)
+		if part.UserID == k.who.UserID {
+			out.You = &entry
+		}
 	}
 	out.Categories = make([]categoryOut, 0, len(categories))
 	for _, category := range categories {
@@ -706,8 +710,10 @@ func (c *controller) payers(in []payerInput, names roster, currency string) ([]d
 }
 
 // recentDuplicate finds an identical expense the same user saved moments ago, so an AI tool that
-// retries a call does not record the purchase twice.
-func (c *controller) recentDuplicate(ctx context.Context, k *caller, tc *tripctx.TripContext, day time.Time, description string, amount decimal.Decimal, currency string) *domainexpense.Expense {
+// retries a call does not record the purchase twice. Payers and the people owing a share must match
+// too, so a corrected retry (e.g. a different payer) is saved instead of swallowed.
+func (c *controller) recentDuplicate(ctx context.Context, k *caller, tc *tripctx.TripContext, day time.Time, description string, amount decimal.Decimal, currency string,
+	payers []domainexpense.Payer, owed []uuid.UUID) *domainexpense.Expense {
 	rows, _, _, err := c.deps.Expenses.List(ctx, *tc, expensedomain.Filter{DateFrom: &day, DateTo: &day, Page: 1, PerPage: 100})
 	if err != nil {
 		return nil
@@ -715,11 +721,79 @@ func (c *controller) recentDuplicate(ctx context.Context, k *caller, tc *tripctx
 	for index := range rows {
 		row := rows[index]
 		if row.CreatedByUserID == k.who.UserID && strings.EqualFold(row.Description, description) && row.Currency == currency &&
-			row.Amount.Equal(amount) && time.Since(row.CreatedAt) < duplicateWindow {
+			row.Amount.Equal(amount) && time.Since(row.CreatedAt) < duplicateWindow &&
+			samePayers(row.Payers, payers) && sameOwed(row.Splits, owed) {
 			return &row
 		}
 	}
 	return nil
+}
+
+func samePayers(saved, requested []domainexpense.Payer) bool {
+	totals := map[uuid.UUID]decimal.Decimal{}
+	for _, payer := range saved {
+		totals[payer.UserID] = totals[payer.UserID].Add(payer.Amount)
+	}
+	if len(totals) != len(requested) {
+		return false
+	}
+	for _, payer := range requested {
+		total, ok := totals[payer.UserID]
+		if !ok || !total.Equal(payer.Amount) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameOwed(saved []domainexpense.Split, requested []uuid.UUID) bool {
+	owing := map[uuid.UUID]bool{}
+	for _, split := range saved {
+		if split.Amount.IsPositive() {
+			owing[split.UserID] = true
+		}
+	}
+	wanted := map[uuid.UUID]bool{}
+	for _, id := range requested {
+		wanted[id] = true
+	}
+	if len(owing) != len(wanted) {
+		return false
+	}
+	for id := range wanted {
+		if !owing[id] {
+			return false
+		}
+	}
+	return true
+}
+
+// owedBy lists who will owe a share of an add_expense input, before the domain computes amounts.
+func owedBy(input expensedomain.CreateInput) []uuid.UUID {
+	if len(input.Participants) > 0 {
+		return input.Participants
+	}
+	values := input.Manual
+	if values == nil {
+		values = input.Weights
+	}
+	result := make([]uuid.UUID, 0, len(values))
+	for id, value := range values {
+		if value.IsPositive() {
+			result = append(result, id)
+		}
+	}
+	return result
+}
+
+func owedBySplits(splits []domainexpense.Split) []uuid.UUID {
+	result := make([]uuid.UUID, 0, len(splits))
+	for _, split := range splits {
+		if split.Amount.IsPositive() {
+			result = append(result, split.UserID)
+		}
+	}
+	return result
 }
 
 func billShares(subtotals, splits []domainexpense.Split, names roster, scale int32) []billShareOut {

@@ -197,6 +197,7 @@ type tripOut struct {
 	EndDate       string           `json:"end_date"`
 	Status        string           `json:"status"`
 	YourRole      string           `json:"your_role,omitempty"`
+	You           *participantOut  `json:"you,omitempty" jsonschema:"the participant the user talking to you is signed in as; \"me\", \"I\" or \"saya\" means this person"`
 	Participants  []participantOut `json:"participants,omitempty"`
 	Categories    []categoryOut    `json:"categories,omitempty"`
 }
