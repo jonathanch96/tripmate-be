@@ -113,6 +113,7 @@ func TestChatGPTModernDiscoveryAdvertisesToolOAuth(t *testing.T) {
 	writeTools := map[string]bool{
 		"create_bill_expense": true, "add_expense": true, "record_settlement": true,
 		"set_exchange_rate": true, "create_trip": true, "invite_participant": true,
+		"update_expense": true, "update_trip": true,
 	}
 	for _, tool := range response.Result.Tools {
 		schemes, ok := tool.Meta["securitySchemes"].([]any)

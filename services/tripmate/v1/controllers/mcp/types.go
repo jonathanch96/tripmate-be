@@ -125,6 +125,26 @@ type addExpenseInput struct {
 	Note         string       `json:"note,omitempty"`
 }
 
+type updateExpenseInput struct {
+	TripCode     string       `json:"trip_code" jsonschema:"the trip's code"`
+	ExpenseID    string       `json:"expense_id" jsonschema:"id of the expense to change, from list_expenses"`
+	Description  string       `json:"description,omitempty" jsonschema:"new description; leave empty to keep it"`
+	Date         string       `json:"date,omitempty" jsonschema:"new date YYYY-MM-DD; leave empty to keep it"`
+	CategoryID   string       `json:"category_id,omitempty" jsonschema:"new category id from get_trip; leave empty to keep it"`
+	Note         string       `json:"note,omitempty" jsonschema:"new note; leave empty to keep it"`
+	Amount       Money        `json:"amount,omitempty" jsonschema:"new total amount; leave empty to keep it. Changing it needs paid_by and the split again"`
+	Currency     string       `json:"currency,omitempty" jsonschema:"new ISO 4217 currency code; leave empty to keep the expense's current currency. Changing it needs paid_by and the split again"`
+	SplitType    string       `json:"split_type,omitempty" jsonschema:"equal | manual | percent | shares. Required, with paid_by, whenever amount, currency, payers or who owes change"`
+	PaidBy       []payerInput `json:"paid_by,omitempty" jsonschema:"everyone who paid (the full list, not just changes); amounts must add up to the total"`
+	Participants []string     `json:"participants,omitempty" jsonschema:"equal split only: user_ids sharing the cost equally"`
+	Splits       []splitInput `json:"splits,omitempty" jsonschema:"manual / percent / shares splits: one entry per person"`
+}
+
+type updateTripInput struct {
+	TripCode string `json:"trip_code" jsonschema:"the trip's code"`
+	Name     string `json:"name" jsonschema:"the trip's new name, up to 160 characters"`
+}
+
 type billItemInput struct {
 	Name    string   `json:"name" jsonschema:"item name as printed"`
 	Amount  Money    `json:"amount" jsonschema:"line total for this item (quantity x price, after any item-level discount)"`

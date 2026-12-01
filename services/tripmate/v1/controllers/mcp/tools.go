@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jblabs/tripmate-be/pkg/money"
@@ -70,6 +71,10 @@ func (c *controller) registerTools(server *mcp.Server) {
 	mcp.AddTool(server, &mcp.Tool{Name: "add_expense", Meta: oauthMeta(domainoauth.ScopeRead, domainoauth.ScopeWrite), Annotations: writes("Add an expense"), InputSchema: inputSchema[addExpenseInput](),
 		Description: "Add a non-itemised expense to a trip (taxi, hotel, tickets...). split_type equal needs participants; manual, percent and shares need splits. " +
 			"For a restaurant bill or receipt with line items, use create_bill_expense instead."}, c.addExpense)
+	mcp.AddTool(server, &mcp.Tool{Name: "update_expense", Meta: oauthMeta(domainoauth.ScopeRead, domainoauth.ScopeWrite), Annotations: writes("Edit an expense"), InputSchema: inputSchema[updateExpenseInput](),
+		Description: "Change an existing expense: fix its description, date, category, note, amount, currency, who paid or who owes. Get expense_id from list_expenses. " +
+			"Only pass what changes, except that changing the amount, currency, payers or shares needs the full paid_by and split_type (with participants or splits) again. " +
+			"An itemised bill can be re-split this way as equal, manual, percent or shares. Show the user the change and confirm before calling."}, c.updateExpense)
 	mcp.AddTool(server, &mcp.Tool{Name: "record_settlement", Meta: oauthMeta(domainoauth.ScopeRead, domainoauth.ScopeWrite), Annotations: writes("Record a repayment"), InputSchema: inputSchema[settlementInput](),
 		Description: "Record that one participant paid another back. Use get_balances to see who owes whom."}, c.recordSettlement)
 	mcp.AddTool(server, &mcp.Tool{Name: "set_exchange_rate", Meta: oauthMeta(domainoauth.ScopeRead, domainoauth.ScopeWrite), Annotations: writes("Set an exchange rate"), InputSchema: inputSchema[setRateInput](),
@@ -77,6 +82,8 @@ func (c *controller) registerTools(server *mcp.Server) {
 			"ask the user for the rate first and pass the number they confirm. It replaces any earlier rate for that currency and applies to every amount in that currency on the trip."}, c.setExchangeRate)
 	mcp.AddTool(server, &mcp.Tool{Name: "create_trip", Meta: oauthMeta(domainoauth.ScopeRead, domainoauth.ScopeWrite), Annotations: writes("Create a trip"), InputSchema: inputSchema[createTripInput](),
 		Description: "Create a new trip with the user as its planner. Confirm the name, dates and base currency with the user first."}, c.createTrip)
+	mcp.AddTool(server, &mcp.Tool{Name: "update_trip", Meta: oauthMeta(domainoauth.ScopeRead, domainoauth.ScopeWrite), Annotations: writes("Rename a trip"), InputSchema: inputSchema[updateTripInput](),
+		Description: "Rename a trip (trip planners only). Confirm the new name with the user first."}, c.updateTrip)
 	mcp.AddTool(server, &mcp.Tool{Name: "invite_participant", Meta: oauthMeta(domainoauth.ScopeRead, domainoauth.ScopeWrite), Annotations: writes("Add a participant"), InputSchema: inputSchema[inviteInput](),
 		Description: "Add someone to a trip by email (trip planners only). If they have no TripMate account yet, they are added right away and the trip appears when they sign up with that email."}, c.invite)
 }
@@ -424,46 +431,18 @@ func (c *controller) addExpense(ctx context.Context, req *mcp.CallToolRequest, i
 	if err != nil {
 		return nil, savedExpenseOut{}, err
 	}
+	split, err := parseSplit(in.SplitType, in.Participants, in.Splits, names, currency)
+	if err != nil {
+		return nil, savedExpenseOut{}, err
+	}
 	input := expensedomain.CreateInput{ExpenseDate: day, Description: strings.TrimSpace(in.Description), Amount: amount, Currency: currency,
-		SplitType: domainexpense.SplitType(strings.ToLower(strings.TrimSpace(in.SplitType))), Payers: payers,
+		SplitType: split.splitType, Payers: payers, Participants: split.participants, Manual: split.manual, Weights: split.weights,
 		Source: domainexpense.SourceAssistant, CreatedVia: k.createdVia()}
 	if input.CategoryID, err = optionalUUID("category_id", in.CategoryID); err != nil {
 		return nil, savedExpenseOut{}, err
 	}
 	if note := strings.TrimSpace(in.Note); note != "" {
 		input.Note = &note
-	}
-	switch input.SplitType {
-	case domainexpense.SplitEqual:
-		if len(in.Participants) == 0 {
-			return nil, savedExpenseOut{}, errors.New("an equal split needs participants: the user_ids sharing the cost")
-		}
-		if input.Participants, err = names.resolve("participants", in.Participants); err != nil {
-			return nil, savedExpenseOut{}, err
-		}
-	case domainexpense.SplitManual, domainexpense.SplitPercent, domainexpense.SplitShares:
-		if len(in.Splits) == 0 {
-			return nil, savedExpenseOut{}, fmt.Errorf("a %s split needs splits: one entry per person", input.SplitType)
-		}
-		values := make(map[uuid.UUID]decimal.Decimal, len(in.Splits))
-		for index, split := range in.Splits {
-			ids, err := names.resolve(fmt.Sprintf("splits[%d].user_id", index), []string{split.UserID})
-			if err != nil {
-				return nil, savedExpenseOut{}, err
-			}
-			value, err := split.Value.DecimalIn(fmt.Sprintf("splits[%d].value", index), currency)
-			if err != nil {
-				return nil, savedExpenseOut{}, err
-			}
-			values[ids[0]] = value
-		}
-		if input.SplitType == domainexpense.SplitManual {
-			input.Manual = values
-		} else {
-			input.Weights = values
-		}
-	default:
-		return nil, savedExpenseOut{}, errors.New("split_type must be equal, manual, percent or shares (use create_bill_expense for itemised bills)")
 	}
 	if duplicate := c.recentDuplicate(ctx, k, tc, day, input.Description, amount, currency, payers, owedBy(input)); duplicate != nil {
 		return nil, savedExpenseOut{Expense: expenseSummary(*duplicate, names), InBase: conv.out(amount), Duplicate: true,
@@ -474,6 +453,179 @@ func (c *controller) addExpense(ctx context.Context, req *mcp.CallToolRequest, i
 		return nil, savedExpenseOut{}, toolError(err)
 	}
 	return nil, savedExpenseOut{Expense: expenseSummary(*created, names), InBase: conv.out(amount), Message: savedMessage(created)}, nil
+}
+
+// splitChoice is a parsed non-itemised split: exactly one of participants, manual or weights is set.
+type splitChoice struct {
+	splitType    domainexpense.SplitType
+	participants []uuid.UUID
+	manual       map[uuid.UUID]decimal.Decimal
+	weights      map[uuid.UUID]decimal.Decimal
+}
+
+func parseSplit(rawType string, participants []string, splits []splitInput, names roster, currency string) (splitChoice, error) {
+	choice := splitChoice{splitType: domainexpense.SplitType(strings.ToLower(strings.TrimSpace(rawType)))}
+	switch choice.splitType {
+	case domainexpense.SplitEqual:
+		if len(participants) == 0 {
+			return splitChoice{}, errors.New("an equal split needs participants: the user_ids sharing the cost")
+		}
+		ids, err := names.resolve("participants", participants)
+		if err != nil {
+			return splitChoice{}, err
+		}
+		choice.participants = ids
+	case domainexpense.SplitManual, domainexpense.SplitPercent, domainexpense.SplitShares:
+		if len(splits) == 0 {
+			return splitChoice{}, fmt.Errorf("a %s split needs splits: one entry per person", choice.splitType)
+		}
+		values := make(map[uuid.UUID]decimal.Decimal, len(splits))
+		for index, split := range splits {
+			ids, err := names.resolve(fmt.Sprintf("splits[%d].user_id", index), []string{split.UserID})
+			if err != nil {
+				return splitChoice{}, err
+			}
+			value, err := split.Value.DecimalIn(fmt.Sprintf("splits[%d].value", index), currency)
+			if err != nil {
+				return splitChoice{}, err
+			}
+			values[ids[0]] = value
+		}
+		if choice.splitType == domainexpense.SplitManual {
+			choice.manual = values
+		} else {
+			choice.weights = values
+		}
+	default:
+		return splitChoice{}, errors.New("split_type must be equal, manual, percent or shares (use create_bill_expense for itemised bills)")
+	}
+	return choice, nil
+}
+
+func (c *controller) updateExpense(ctx context.Context, req *mcp.CallToolRequest, in updateExpenseInput) (*mcp.CallToolResult, savedExpenseOut, error) {
+	ctx, k, err := c.caller(ctx, req)
+	if err != nil {
+		return nil, savedExpenseOut{}, err
+	}
+	if err := k.requireWrite(); err != nil {
+		return nil, savedExpenseOut{}, err
+	}
+	tc, err := c.trip(ctx, k, in.TripCode)
+	if err != nil {
+		return nil, savedExpenseOut{}, toolError(err)
+	}
+	id, err := uuid.Parse(strings.TrimSpace(in.ExpenseID))
+	if err != nil {
+		return nil, savedExpenseOut{}, fmt.Errorf("expense_id: %q is not an expense id - use the id from list_expenses", in.ExpenseID)
+	}
+	current, err := c.deps.Expenses.Get(ctx, *tc, id)
+	if err != nil {
+		return nil, savedExpenseOut{}, toolError(err)
+	}
+	names, err := c.names(ctx, k, tc)
+	if err != nil {
+		return nil, savedExpenseOut{}, toolError(err)
+	}
+	input := expensedomain.UpdateInput{Version: current.Version}
+	changed := false
+	if description := strings.TrimSpace(in.Description); description != "" {
+		input.Description, changed = &description, true
+	}
+	if strings.TrimSpace(in.Date) != "" {
+		day, err := parseDate("date", in.Date)
+		if err != nil {
+			return nil, savedExpenseOut{}, err
+		}
+		input.ExpenseDate, changed = &day, true
+	}
+	if strings.TrimSpace(in.CategoryID) != "" {
+		if input.CategoryID, err = optionalUUID("category_id", in.CategoryID); err != nil {
+			return nil, savedExpenseOut{}, err
+		}
+		changed = true
+	}
+	if note := strings.TrimSpace(in.Note); note != "" {
+		input.Note, changed = &note, true
+	}
+	var conv *conversion
+	amount := current.Amount
+	moneyChanged := !in.Amount.IsZero() || strings.TrimSpace(in.Currency) != "" || strings.TrimSpace(in.SplitType) != "" ||
+		len(in.PaidBy) > 0 || len(in.Participants) > 0 || len(in.Splits) > 0
+	if moneyChanged {
+		if strings.TrimSpace(in.SplitType) == "" || len(in.PaidBy) == 0 {
+			return nil, savedExpenseOut{}, errors.New("nothing was saved: changing the amount, currency, who paid or who owes needs the full paid_by and split_type " +
+				"(with participants or splits) again, not just the part that changes. Use list_expenses to see the current payers and shares, then call update_expense with all of them")
+		}
+		code := current.Currency
+		if raw := strings.TrimSpace(in.Currency); raw != "" {
+			code = raw
+		}
+		resolved, err := c.currencyFor(ctx, k, tc, code)
+		if err != nil {
+			return nil, savedExpenseOut{}, err
+		}
+		conv = &resolved
+		if !in.Amount.IsZero() {
+			if amount, err = in.Amount.DecimalIn("amount", conv.Currency); err != nil {
+				return nil, savedExpenseOut{}, err
+			}
+		}
+		payers, err := c.payers(in.PaidBy, names, conv.Currency)
+		if err != nil {
+			return nil, savedExpenseOut{}, err
+		}
+		split, err := parseSplit(in.SplitType, in.Participants, in.Splits, names, conv.Currency)
+		if err != nil {
+			return nil, savedExpenseOut{}, err
+		}
+		input.Amount, input.Currency, input.SplitType = &amount, &conv.Currency, &split.splitType
+		input.Payers, input.Participants, input.Manual, input.Weights = payers, split.participants, split.manual, split.weights
+		changed = true
+	}
+	if !changed {
+		return nil, savedExpenseOut{}, errors.New("nothing to change: pass at least one field to update")
+	}
+	updated, err := c.deps.Expenses.Update(ctx, k.who, *tc, id, input)
+	if err != nil {
+		return nil, savedExpenseOut{}, toolError(err)
+	}
+	out := savedExpenseOut{Expense: expenseSummary(*updated, names), Message: "Updated."}
+	if updated.Status == domainexpense.StatusPending {
+		out.Message = "Updated. This trip needs the planner to approve expenses, so the change counts once approved."
+	}
+	if conv != nil {
+		out.InBase = conv.out(amount)
+	}
+	return nil, out, nil
+}
+
+func (c *controller) updateTrip(ctx context.Context, req *mcp.CallToolRequest, in updateTripInput) (*mcp.CallToolResult, tripOut, error) {
+	ctx, k, err := c.caller(ctx, req)
+	if err != nil {
+		return nil, tripOut{}, err
+	}
+	if err := k.requireWrite(); err != nil {
+		return nil, tripOut{}, err
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" || utf8.RuneCountInString(name) > 160 {
+		return nil, tripOut{}, errors.New("name must be 1 to 160 characters")
+	}
+	tc, err := c.trip(ctx, k, in.TripCode)
+	if err != nil {
+		return nil, tripOut{}, toolError(err)
+	}
+	// UpdateSettings replaces every setting, so send the trip's current ones back unchanged.
+	if _, err := c.deps.Trips.UpdateSettings(ctx, k.who.UserID, tc.Trip.Code, tripdomain.UpdateSettingsInput{
+		Name: &name, Settings: tc.Trip.Settings, Version: tc.Trip.Version,
+	}); err != nil {
+		return nil, tripOut{}, toolError(err)
+	}
+	detail, err := c.tripDetail(ctx, k, tc.Trip.Code)
+	if err != nil {
+		return nil, tripOut{}, toolError(err)
+	}
+	return nil, *detail, nil
 }
 
 func (c *controller) recordSettlement(ctx context.Context, req *mcp.CallToolRequest, in settlementInput) (*mcp.CallToolResult, savedSettlementOut, error) {

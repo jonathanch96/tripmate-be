@@ -43,3 +43,22 @@ func TestOwedByUsesWhicheverSplitInputIsSet(t *testing.T) {
 		t.Fatalf("weights = %v", got)
 	}
 }
+
+func TestParseSplitBuildsTheMatchingInput(t *testing.T) {
+	ana, budi := uuid.New(), uuid.New()
+	names := roster{ana: "Ana", budi: "Budi"}
+	equal, err := parseSplit("Equal", []string{ana.String()}, nil, names, "IDR")
+	if err != nil || equal.splitType != expense.SplitEqual || len(equal.participants) != 1 || equal.manual != nil {
+		t.Fatalf("equal = %+v, %v", equal, err)
+	}
+	manual, err := parseSplit("manual", nil, []splitInput{{UserID: budi.String(), Value: "95"}}, names, "PHP")
+	if err != nil || !manual.manual[budi].Equal(decimal.NewFromInt(95)) || manual.weights != nil {
+		t.Fatalf("manual = %+v, %v", manual, err)
+	}
+	if _, err := parseSplit("item", nil, nil, names, "IDR"); err == nil {
+		t.Fatal("item splits must be refused")
+	}
+	if _, err := parseSplit("equal", nil, nil, names, "IDR"); err == nil {
+		t.Fatal("an equal split without participants must be refused")
+	}
+}
