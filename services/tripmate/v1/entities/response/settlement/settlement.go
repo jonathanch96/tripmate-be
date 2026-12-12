@@ -21,10 +21,12 @@ type Settlement struct {
 	ToUserID   uuid.UUID `json:"to_user_id"`
 	FromUser   *User     `json:"from_user"`
 	ToUser     *User     `json:"to_user"`
-	Amount     string    `json:"amount"`
-	Currency   string    `json:"currency"`
-	Method     string    `json:"method"`
-	Status     string    `json:"status"`
+	// CreatedByUserID is who recorded the settlement, which need not be either party.
+	CreatedByUserID uuid.UUID `json:"created_by_user_id"`
+	Amount          string    `json:"amount"`
+	Currency        string    `json:"currency"`
+	Method          string    `json:"method"`
+	Status          string    `json:"status"`
 	// Bank details are the snapshot taken when the settlement was recorded, not a live read of the
 	// payee's participant record. The account number is always masked on the way out.
 	BankName          *string    `json:"bank_name"`
@@ -49,7 +51,7 @@ func FromDomain(entity domainsettlement.Settlement, tc tripctx.TripContext) Sett
 		Method: string(entity.Method), Status: string(entity.Status), BankName: entity.BankName,
 		BankAccountNumber: maskAccount(entity.BankAccountNumber), BankAccountHolder: entity.BankAccountHolder,
 		Note: entity.Note, ProofURL: entity.ProofURL, ApprovedBy: entity.ApprovedByUserID, ApprovedAt: entity.ApprovedAt,
-		RejectedReason: entity.RejectedReason, Date: entity.SettlementDate.Format("2006-01-02"), Version: entity.Version,
+		RejectedReason: entity.RejectedReason, CreatedByUserID: entity.CreatedByUserID, Date: entity.SettlementDate.Format("2006-01-02"), Version: entity.Version,
 		CreatedAt: entity.CreatedAt, UpdatedAt: entity.UpdatedAt}
 	result.FromUser, result.ToUser = publicUser(entity.FromUser), publicUser(entity.ToUser)
 	// Approval no longer gates editability - it only decides whether the ledger counts this
