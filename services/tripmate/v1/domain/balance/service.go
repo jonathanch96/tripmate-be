@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -206,6 +207,7 @@ func (s *service) Ledger(ctx context.Context, tc tripctx.TripContext, filter Led
 		categoryID         *uuid.UUID
 		paid, share        *decimal.Decimal
 		counterpartyUserID *uuid.UUID
+		payerUserIDs       []uuid.UUID
 		delta              decimal.Decimal
 	}
 	var drafts []draft
@@ -218,8 +220,12 @@ func (s *service) Ledger(ctx context.Context, tc tripctx.TripContext, filter Led
 		id := expense.ID
 		if !filtering {
 			paid := decimal.Zero
+			var otherPayers []uuid.UUID
 			for _, payer := range expense.Payers {
 				if payer.UserID != member {
+					if payer.Amount.IsPositive() && !slices.Contains(otherPayers, payer.UserID) {
+						otherPayers = append(otherPayers, payer.UserID)
+					}
 					continue
 				}
 				amount, convertErr := convert(payer.Amount)
@@ -241,7 +247,7 @@ func (s *service) Ledger(ctx context.Context, tc tripctx.TripContext, filter Led
 			}
 			if delta := paid.Sub(share); delta.Abs().GreaterThan(money.Epsilon) {
 				drafts = append(drafts, draft{kind: domainbalance.LedgerEntryExpense, date: expense.ExpenseDate, expenseID: &id,
-					description: expense.Description, categoryID: expense.CategoryID, paid: &paid, share: &share, delta: delta})
+					description: expense.Description, categoryID: expense.CategoryID, paid: &paid, share: &share, payerUserIDs: otherPayers, delta: delta})
 			}
 			continue
 		}
@@ -316,7 +322,7 @@ func (s *service) Ledger(ctx context.Context, tc tripctx.TripContext, filter Led
 		running = running.Add(d.delta)
 		entries[i] = domainbalance.LedgerEntry{Kind: d.kind, Date: d.date, ExpenseID: d.expenseID, SettlementID: d.settlementID,
 			Description: d.description, CategoryID: d.categoryID, Paid: d.paid, Share: d.share,
-			CounterpartyUserID: d.counterpartyUserID, Delta: d.delta, RunningBalance: running}
+			CounterpartyUserID: d.counterpartyUserID, PayerUserIDs: d.payerUserIDs, Delta: d.delta, RunningBalance: running}
 	}
 	result := &domainbalance.Ledger{BaseCurrency: strings.ToUpper(tc.Trip.BaseCurrency), MemberUserID: member, Entries: entries, NetBalance: running}
 	if filtering {

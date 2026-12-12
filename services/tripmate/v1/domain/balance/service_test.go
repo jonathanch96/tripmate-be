@@ -2,6 +2,7 @@ package balance_test
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -248,6 +249,27 @@ func TestLedgerUnfilteredExcludesSelfTransactionsAndTracksRunningBalance(t *test
 	}
 	if !result.NetBalance.Equal(decimal.NewFromInt(70)) {
 		t.Fatalf("NetBalance = %s, want 70", result.NetBalance)
+	}
+}
+
+func TestLedgerUnfilteredListsOtherPayers(t *testing.T) {
+	a, b, c := uuid.UUID{15: 1}, uuid.UUID{15: 2}, uuid.UUID{15: 3}
+	participants := participantRows{participant(a, "Ana"), participant(b, "Ben"), participant(c, "Cara")}
+	day := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	// B and A both pay; A's row names only B, and C (who paid nothing) sees both payers.
+	dinner := domainexpense.Expense{ID: uuid.New(), ExpenseDate: day, Description: "Dinner", Currency: "PHP", Status: domainexpense.StatusApproved,
+		Payers: []domainexpense.Payer{{UserID: b, Amount: decimal.NewFromInt(100)}, {UserID: a, Amount: decimal.NewFromInt(50)}},
+		Splits: []domainexpense.Split{{UserID: a, Amount: decimal.NewFromInt(10)}, {UserID: b, Amount: decimal.NewFromInt(70)}, {UserID: c, Amount: decimal.NewFromInt(70)}}}
+	service := balancedomain.NewService(balancedomain.Dependencies{Expenses: expenseRows{dinner}, Settlements: settlementRows{}, Participants: participants, FX: tableProvider{table: fxdomain.NewRateTable(nil)}})
+	trip := tripctx.TripContext{Trip: domaintrip.Trip{ID: uuid.New(), BaseCurrency: "PHP"}}
+
+	forA, err := service.Ledger(context.Background(), trip, balancedomain.LedgerFilter{MemberUserID: a})
+	if err != nil || len(forA.Entries) != 1 || !slices.Equal(forA.Entries[0].PayerUserIDs, []uuid.UUID{b}) {
+		t.Fatalf("A ledger = %+v err=%v, want payers [B]", forA, err)
+	}
+	forC, err := service.Ledger(context.Background(), trip, balancedomain.LedgerFilter{MemberUserID: c})
+	if err != nil || len(forC.Entries) != 1 || !slices.Equal(forC.Entries[0].PayerUserIDs, []uuid.UUID{b, a}) {
+		t.Fatalf("C ledger = %+v err=%v, want payers [B A]", forC, err)
 	}
 }
 

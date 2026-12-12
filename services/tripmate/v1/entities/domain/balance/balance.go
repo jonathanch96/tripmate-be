@@ -71,8 +71,11 @@ type LedgerEntry struct {
 	Paid               *decimal.Decimal
 	Share              *decimal.Decimal
 	CounterpartyUserID *uuid.UUID
-	Delta              decimal.Decimal
-	RunningBalance     decimal.Decimal
+	// PayerUserIDs lists who else fronted the money for an expense row in the unfiltered view
+	// (the member themselves is left out), so a statement line can say who the share is owed to.
+	PayerUserIDs   []uuid.UUID
+	Delta          decimal.Decimal
+	RunningBalance decimal.Decimal
 }
 
 // Ledger is one member's statement of every expense/settlement that actually moved their balance -

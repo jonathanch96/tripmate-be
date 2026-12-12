@@ -96,8 +96,10 @@ type LedgerEntry struct {
 	Paid               *string    `json:"paid,omitempty"`
 	Share              *string    `json:"share,omitempty"`
 	CounterpartyUserID *uuid.UUID `json:"counterparty_user_id,omitempty"`
-	Delta              string     `json:"delta"`
-	RunningBalance     string     `json:"running_balance"`
+	// PayerUserIDs are the expense's other payers, only present for expense rows in the unfiltered view.
+	PayerUserIDs   []uuid.UUID `json:"payer_user_ids,omitempty"`
+	Delta          string      `json:"delta"`
+	RunningBalance string      `json:"running_balance"`
 }
 
 type Ledger struct {
@@ -114,7 +116,7 @@ func LedgerFromDomain(entity domainbalance.Ledger) Ledger {
 	for i, row := range entity.Entries {
 		entries[i] = LedgerEntry{Kind: string(row.Kind), Date: row.Date.Format("2006-01-02"), ExpenseID: row.ExpenseID,
 			SettlementID: row.SettlementID, Description: row.Description, CategoryID: row.CategoryID,
-			CounterpartyUserID: row.CounterpartyUserID, Delta: row.Delta.StringFixedBank(scale), RunningBalance: row.RunningBalance.StringFixedBank(scale)}
+			CounterpartyUserID: row.CounterpartyUserID, PayerUserIDs: row.PayerUserIDs, Delta: row.Delta.StringFixedBank(scale), RunningBalance: row.RunningBalance.StringFixedBank(scale)}
 		if row.Paid != nil {
 			paid := row.Paid.StringFixedBank(scale)
 			entries[i].Paid = &paid
